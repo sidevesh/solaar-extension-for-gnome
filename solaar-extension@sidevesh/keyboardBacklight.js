@@ -165,26 +165,21 @@ class HidppNode {
         return;
       }
 
-      // Receivers also send reports that aren't HID++, such as mouse motion.
-      // Their bytes mean something else, so a read that doesn't start with a
-      // HID++ report ID is skipped whole rather than searched for one.
-      const data = bytes.toArray();
-      for (let start = 0, length; start < data.length; start += length) {
-        length = REPORT_LENGTHS.get(data[start]);
-        if (!length || start + length > data.length)
-          break;
-        // Keep reading even if one report can't be handled.
-        try {
-          this._handleReport(data.slice(start, start + length));
-        } catch (e) {
-          logError(e, `Solaar Extension: ${this._path}`);
-        }
+      // Each hidraw read returns one report. Keep its boundary so bytes
+      // inside another report cannot be mistaken for a HID++ report ID.
+      try {
+        this._handleReport(bytes.toArray());
+      } catch (e) {
+        logError(e, `Solaar Extension: ${this._path}`);
       }
       this._read();
     });
   }
 
   _handleReport(report) {
+    if (REPORT_LENGTHS.get(report[0]) !== report.length)
+      return;
+
     const [, number, subId, address] = report;
     if (!DEVICE_NUMBERS.includes(number))
       return;

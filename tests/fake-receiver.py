@@ -4,6 +4,7 @@
 # hidraw node, and prints its path. It then answers HID++ requests for the
 # devices below and logs them as JSON lines on stdout. Commands on stdin:
 #   send <hex>     write a report, e.g. a notification
+#   send-raw <hex> write the bytes without padding to a report length
 #   wake <number>  connect a sleeping device and announce it, as receivers do
 #   sleep <number> disconnect a device and announce it
 #   awake <number> connect a sleeping device without announcing it
@@ -76,6 +77,8 @@ while True:
         command, argument = line.split()
         if command == 'send':
             write(bytes.fromhex(argument))
+        elif command == 'send-raw':
+            os.write(master, bytes.fromhex(argument))
         else:
             connection(int(argument), command != 'sleep', command != 'awake')
         log(done=line.strip())
