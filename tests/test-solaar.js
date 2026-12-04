@@ -384,6 +384,16 @@ const tests = [
       throw new Error(`Sent requests to devices that don't exist: ${JSON.stringify(strays)}`);
   }],
 
+  ['ignores a HID++ report with trailing bytes', async () => {
+    await clearOsds();
+    // The valid-looking prefix must not be accepted as a shorter report.
+    const malformed = [0x11, 2, KEYBOARD_BACKLIGHT_INDEX[2], 0x00, KEYBOARD_LEVELS, 2,
+      ...Array(15).fill(0)];
+    await receiverCommand(`send-raw ${hex(malformed)}`);
+    await sendBacklightLevel(2, 3);
+    await expectOsds('OSDs', [keyboardOsd(3 / (KEYBOARD_LEVELS - 1))]);
+  }],
+
   ['finds a keyboard when it wakes up', async () => {
     await clearOsds();
     const since = requests().length;
