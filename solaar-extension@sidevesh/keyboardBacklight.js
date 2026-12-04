@@ -10,6 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const LOGITECH_VENDOR_ID = 0x046d;
 const BACKLIGHT2 = 0x1982;
+const DEVICE_NAME = 0x0005;
 
 // A HID++ report's first byte is its report ID, which sets its length.
 const SHORT_REPORT = 0x10;
@@ -36,7 +37,8 @@ const HIDPP20_ERROR = 0xff;
 const REQUEST_TIMEOUT_MS = 2000;
 
 export class KeyboardBacklightOsd {
-  constructor() {
+  constructor(settings) {
+    this._settings = settings;
     this._nodes = new Map();
     this._cancellable = new Gio.Cancellable();
     this._ready = this._start();
@@ -59,7 +61,8 @@ export class KeyboardBacklightOsd {
       return;
 
     try {
-      this._nodes.set(path, new HidppNode(path, this._streams, () => this._removeHidraw(path)));
+      this._nodes.set(path, new HidppNode(path, this._streams, () => this._removeHidraw(path),
+        () => this._settings.get_boolean('show-keyboard-name')));
     } catch (e) {
       // Usually missing permissions: Solaar's udev rules grant access to
       // Logitech receivers and devices only.
@@ -115,9 +118,10 @@ export class KeyboardBacklightOsd {
 }
 
 class HidppNode {
-  constructor(path, streams, onClosed) {
+  constructor(path, streams, onClosed, showsName) {
     this._path = path;
     this._onClosed = onClosed;
+    this._showsName = showsName;
     this._channel = GLib.IOChannel.new_file(path, 'r+');
     const fd = this._channel.unix_get_fd();
     this._input = new streams.InputStream({ fd, close_fd: false });
@@ -127,7 +131,8 @@ class HidppNode {
     this._pending = null;
     this._timeoutId = 0;
     // Device number to the index of its backlight feature, 0 for a device
-    // without one. Missing until the device answered.
+    // without one, and its name when it has one. Missing until the device
+    // answered.
     this._backlights = new Map();
     this._probing = new Set();
 
@@ -222,9 +227,9 @@ class HidppNode {
 
     // The backlight's only notification, function 0, sent whenever the
     // backlight changes: [number of levels, level, status, effect, ...]
-    const index = this._backlights.get(number);
+    const { index, name } = this._backlights.get(number);
     if (index && subId === index && address === 0x00)
-      showOsd(report[4], report[5]);
+      showOsd(report[4], report[5], this._showsName() ? name : null);
   }
 
   async _probe(number) {
@@ -238,11 +243,38 @@ class HidppNode {
       if (!feature)
         return;
 
-      if (!this._cancellable.is_cancelled())
-        this._backlights.set(number, feature[4]);
+      if (this._cancellable.is_cancelled())
+        return;
+
+      const backlight = { index: feature[4], name: null };
+      this._backlights.set(number, backlight);
+      if (backlight.index)
+        backlight.name = await this._readName(number);
     } finally {
       this._probing.delete(number);
     }
+  }
+
+  // The device's name, or null if it can't say. The name feature returns its
+  // length, then the name in pieces of up to 16 characters.
+  async _readName(number) {
+    const feature = await this._request(number, 0x00, 0x0, [DEVICE_NAME >> 8, DEVICE_NAME & 0xff]);
+    const index = feature?.[4];
+    if (!index)
+      return null;
+
+    const length = (await this._request(number, index, 0x0))?.[4];
+    if (!length)
+      return null;
+
+    const name = [];
+    while (name.length < length) {
+      const piece = await this._request(number, index, 0x1, [name.length]);
+      if (!piece)
+        return null;
+      name.push(...piece.slice(4));
+    }
+    return new TextDecoder().decode(new Uint8Array(name.slice(0, length)));
   }
 
   // Sends one request at a time and resolves with the reply, or null on an
@@ -298,15 +330,15 @@ class HidppNode {
 // Shows the level out of the keyboard's levels, which include 0. A backlight
 // that is only on or off, or that doesn't say how many levels it has, shows
 // as full or empty, as GNOME does for laptop keyboards like that.
-function showOsd(levels, level) {
+function showOsd(levels, level, label) {
   const value = levels > 1 ? Math.min(level, levels - 1) / (levels - 1) : Number(level > 0);
   const icon = Gio.ThemedIcon.new('keyboard-brightness-symbolic');
   const osd = Main.osdWindowManager;
   // GNOME 45 shows on all monitors with show(-1, ...).
   if (osd.showAll)
-    osd.showAll(icon, null, value, 1);
+    osd.showAll(icon, label, value, 1);
   else
-    osd.show(-1, icon, null, value, 1);
+    osd.show(-1, icon, label, value, 1);
 }
 
 // GLib 2.80 moved the Unix streams from Gio to GioUnix.

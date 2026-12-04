@@ -193,8 +193,11 @@ const sendBacklightLevel = (number, level, levels = KEYBOARD_LEVELS) =>
   sendReport(number, KEYBOARD_BACKLIGHT_INDEX[number], 0x00, [levels, level, 0x01, 0x00]);
 
 // The OSD's level goes from 0 to 1.
-const keyboardOsd = value =>
-  ({ icon: 'keyboard-brightness-symbolic', label: null, level: value, maxLevel: 1 });
+const keyboardOsd = (value, label = null) =>
+  ({ icon: 'keyboard-brightness-symbolic', label, level: value, maxLevel: 1 });
+
+const setShowKeyboardName = enabled =>
+  shellEval(`${STATE_OBJ}.getSettings().set_boolean('show-keyboard-name', ${enabled});`);
 
 // Records the OSDs shown from now on, while still showing them.
 const clearOsds = () => shellEval(`
@@ -347,6 +350,25 @@ const tests = [
       await sendBacklightLevel(2, level);
       await expectOsds(`OSD for level ${level}`, [keyboardOsd(level / (KEYBOARD_LEVELS - 1))]);
     }
+  }],
+
+  ['labels the OSD with the keyboard name only when asked to', async () => {
+    // Keyboard 2 knows its name and keyboard 4 doesn't.
+    await waitFor('the extension to read the name of keyboard 2', () => shellEval(
+      `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2)?.name);`));
+    await clearOsds();
+    await sendBacklightLevel(2, 3);
+    await sendBacklightLevel(4, 3);
+    await expectOsds('OSDs without the name setting', [
+      keyboardOsd(3 / (KEYBOARD_LEVELS - 1)), keyboardOsd(3 / (KEYBOARD_LEVELS - 1))]);
+
+    await setShowKeyboardName(true);
+    await clearOsds();
+    await sendBacklightLevel(2, 3);
+    await sendBacklightLevel(4, 3);
+    await expectOsds('OSDs with the name setting', [
+      keyboardOsd(3 / (KEYBOARD_LEVELS - 1), 'Test Keyboard'), keyboardOsd(3 / (KEYBOARD_LEVELS - 1))]);
+    await setShowKeyboardName(false);
   }],
 
   ['shows a backlight without levels as full or empty', async () => {

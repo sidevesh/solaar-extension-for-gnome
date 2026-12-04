@@ -6,5 +6,10 @@
       <summary>Show the keyboard brightness OSD</summary>
       <description>Show GNOME's keyboard brightness OSD when a Logitech keyboard changes its backlight level.</description>
     </key>
+    <key name="show-keyboard-name" type="b">
+      <default>false</default>
+      <summary>Show the keyboard's name in the keyboard brightness OSD</summary>
+      <description>Label the keyboard brightness OSD with the name of the Logitech keyboard that changed its backlight.</description>
+    </key>
   </schema>
 </schemalist>

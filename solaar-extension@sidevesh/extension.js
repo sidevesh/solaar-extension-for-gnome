@@ -38,7 +38,7 @@ export default class SolaarExtension extends Extension {
 
   _updateKeyboardBacklight() {
     if (this._settings.get_boolean('keyboard-brightness-osd')) {
-      this._keyboardBacklight ??= new KeyboardBacklightOsd();
+      this._keyboardBacklight ??= new KeyboardBacklightOsd(this._settings);
     } else {
       this._keyboardBacklight?.destroy();
       this._keyboardBacklight = null;
