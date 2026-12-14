@@ -380,6 +380,50 @@ const tests = [
     }
   }],
 
+  ['sends long requests to a keyboard that has no short reports', async () => {
+    // As over Bluetooth, where a short request gets no answer.
+    await receiverCommand('long-only on');
+    try {
+      await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+      const since = requests().length;
+      await shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)}, 0x11);`);
+      await waitFor('the extension to find the backlight with long requests', () => shellEval(
+        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2)?.index);`));
+      const sent = requests().slice(since);
+      if (!sent.length || sent.some(report => report[0] !== 0x11 || report.length !== 20))
+        throw new Error(`Expected only long requests, got ${JSON.stringify(sent.map(r => [r[0], r.length]))}`);
+      await clearOsds();
+      await sendBacklightLevel(2, 2);
+      await expectOsds('OSD', [keyboardOsd(2 / (KEYBOARD_LEVELS - 1))]);
+    } finally {
+      await receiverCommand('long-only off');
+      await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+      await addFakeReceiver();
+    }
+  }],
+
+  ['picks the request report from the report descriptor', async () => {
+    const dir = GLib.getenv('SOLAAR_TEST_LOG_DIR');
+    // Vendor usage page 0xFF00 and the given report IDs, in the form of the
+    // descriptors of an MX Keys S over Bluetooth, a receiver and a mouse.
+    const descriptors = {
+      longOnly: [0x06, 0x00, 0xff, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x11, 0x95, 0x13, 0xc0],
+      both: [0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x10, 0x95, 0x06, 0x85, 0x11, 0x95, 0x13, 0xc0],
+      notHidpp: [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x95, 0x06, 0xc0],
+    };
+    for (const [name, bytes] of Object.entries(descriptors))
+      GLib.file_set_contents(GLib.build_filenamev([dir, `${name}.descriptor`]), new Uint8Array(bytes));
+    const read = name => shellEval(`
+      const { readHidppReports } = await import(Main.extensionManager.lookup(${JSON.stringify(UUID)}).dir.get_child('keyboardBacklight.js').get_uri());
+      return await readHidppReports(${JSON.stringify(GLib.build_filenamev([dir, `${name}.descriptor`]))}, null);`);
+    const results = {};
+    for (const name of [...Object.keys(descriptors), 'missing'])
+      results[name] = await read(name);
+    const expected = { longOnly: { short: false }, both: { short: true }, notHidpp: null, missing: null };
+    if (JSON.stringify(results) !== JSON.stringify(expected))
+      throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(results)}`);
+  }],
+
   ['ignores other notifications and replies', async () => {
     await clearOsds();
     // Another feature of the keyboard, the mouse's notification at the
