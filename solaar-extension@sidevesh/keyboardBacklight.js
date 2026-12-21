@@ -111,6 +111,12 @@ export class KeyboardBacklightOsd {
     const vendor = parseInt((hid.get_property('HID_ID') ?? '').split(':')[1], 16);
     if (vendor !== LOGITECH_VENDOR_ID)
       return;
+    // Linux forwards HID++ replies to both a receiver and its child HID
+    // device. Use the receiver only so their requests share one queue.
+    const parentHid = hid.get_parent_with_subsystem('hid', null);
+    if (parentHid?.get_property('DRIVER') === 'logitech-djreceiver')
+      return;
+
     const descriptorPath = `${hid.get_sysfs_path()}/report_descriptor`;
     if (await hasHidppReports(descriptorPath, this._cancellable))
       await this.addHidraw(path);
@@ -249,7 +255,7 @@ class HidppNode {
       const backlight = { index: feature[4], name: null };
       this._backlights.set(number, backlight);
       if (backlight.index)
-        backlight.name = await this._readName(number);
+        backlight.name = await this._readName(number, backlight.index);
     } finally {
       this._probing.delete(number);
     }
@@ -257,10 +263,11 @@ class HidppNode {
 
   // The device's name, or null if it can't say. The name feature returns its
   // length, then the name in pieces of up to 16 characters.
-  async _readName(number) {
+  async _readName(number, backlightIndex) {
     const feature = await this._request(number, 0x00, 0x0, [DEVICE_NAME >> 8, DEVICE_NAME & 0xff]);
     const index = feature?.[4];
-    if (!index)
+    // Function 1 writes settings on BACKLIGHT2 but reads a chunk of DEVICE_NAME.
+    if (!index || index === backlightIndex)
       return null;
 
     const length = (await this._request(number, index, 0x0))?.[4];
