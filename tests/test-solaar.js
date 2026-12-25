@@ -157,6 +157,14 @@ const addFakeReceiver = () => shellEval(`
   await osd.addHidraw(${JSON.stringify(receiver.path)}, receiver);
 `);
 
+// Puts the node back as it was, once it has found keyboard 4 again.
+async function reAddFakeReceiver() {
+  await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+  await addFakeReceiver();
+  await waitFor('the extension to find the keyboards again', () => shellEval(
+    `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2) && n._backlights.get(4));`));
+}
+
 // The test bus can't start services, so the preferences service is started the
 // way its D-Bus service file says.
 function startExtensionsService() {
@@ -383,6 +391,26 @@ const tests = [
       throw new Error(`Expected only backlight feature lookups, got ${JSON.stringify(otherRequests)}`);
   }],
 
+  ['does not label a device with the name of a receiver without the receiver driver', async () => {
+    // As with a Bolt receiver: its devices have numbers, but Linux lists only the receiver.
+    await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+    await shellEval(`
+      const properties = { DRIVER: 'hid-generic', HID_NAME: 'Logitech USB Receiver' };
+      await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)},
+        { get_property: key => properties[key] ?? null });`);
+    try {
+      await waitFor('the extension to find the backlight again', () => shellEval(
+        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2));`));
+      await setShowKeyboardName(true);
+      await clearOsds();
+      await sendBacklightLevel(2, 5);
+      await expectOsds('OSD', [keyboardOsd(5 / (KEYBOARD_LEVELS - 1))]);
+    } finally {
+      await setShowKeyboardName(false);
+      await reAddFakeReceiver();
+    }
+  }],
+
   ['shows a backlight without levels as full or empty', async () => {
     // Older keyboards may not say how many levels they have.
     for (const [levels, level, value] of [[0, 1, 1], [0, 0, 0], [1, 1, 1], [2, 1, 1], [2, 0, 0]]) {
@@ -390,6 +418,49 @@ const tests = [
       await sendBacklightLevel(4, level, levels);
       await expectOsds(`OSD for level ${level} of ${levels}`, [keyboardOsd(value)]);
     }
+  }],
+
+  ['sends long requests to a keyboard that has no short reports', async () => {
+    // As over Bluetooth, where a short request gets no answer.
+    await receiverCommand('long-only on');
+    try {
+      await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+      const since = requests().length;
+      await shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)}, null, 0x11);`);
+      await waitFor('the extension to find the backlight with long requests', () => shellEval(
+        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2));`));
+      const sent = requests().slice(since);
+      if (!sent.length || sent.some(report => report[0] !== 0x11 || report.length !== 20))
+        throw new Error(`Expected only long requests, got ${JSON.stringify(sent.map(r => [r[0], r.length]))}`);
+      await clearOsds();
+      await sendBacklightLevel(2, 2);
+      await expectOsds('OSD', [keyboardOsd(2 / (KEYBOARD_LEVELS - 1))]);
+    } finally {
+      await receiverCommand('long-only off');
+      await reAddFakeReceiver();
+    }
+  }],
+
+  ['picks the request report from the report descriptor', async () => {
+    const dir = GLib.getenv('SOLAAR_TEST_LOG_DIR');
+    // Vendor usage page 0xFF00 and the given report IDs, in the form of the
+    // descriptors of an MX Keys S over Bluetooth, a receiver and a mouse.
+    const descriptors = {
+      longOnly: [0x06, 0x00, 0xff, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x11, 0x95, 0x13, 0xc0],
+      both: [0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x10, 0x95, 0x06, 0x85, 0x11, 0x95, 0x13, 0xc0],
+      notHidpp: [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x95, 0x06, 0xc0],
+    };
+    for (const [name, bytes] of Object.entries(descriptors))
+      GLib.file_set_contents(GLib.build_filenamev([dir, `${name}.descriptor`]), new Uint8Array(bytes));
+    const read = name => shellEval(`
+      const { readHidppReports } = await import(Main.extensionManager.lookup(${JSON.stringify(UUID)}).dir.get_child('keyboardBacklight.js').get_uri());
+      return await readHidppReports(${JSON.stringify(GLib.build_filenamev([dir, `${name}.descriptor`]))}, null);`);
+    const results = {};
+    for (const name of [...Object.keys(descriptors), 'missing'])
+      results[name] = await read(name);
+    const expected = { longOnly: { short: false }, both: { short: true }, notHidpp: null, missing: null };
+    if (JSON.stringify(results) !== JSON.stringify(expected))
+      throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(results)}`);
   }],
 
   ['ignores other notifications and replies', async () => {

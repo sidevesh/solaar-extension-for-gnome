@@ -53,8 +53,9 @@ export class KeyboardBacklightOsd {
   }
 
   // Starts listening on a hidraw node; HID++ nodes of Logitech devices are
-  // found and added automatically.
-  async addHidraw(path, hid = null) {
+  // found and added automatically. Requests go out as the given report, short
+  // unless the node only has long ones.
+  async addHidraw(path, hid = null, requestReport = SHORT_REPORT) {
     await this._ready;
     if (this._cancellable.is_cancelled() || this._nodes.has(path))
       return;
@@ -63,7 +64,7 @@ export class KeyboardBacklightOsd {
       this._nodes.set(path, new HidppNode(path, this._streams, () => this._removeHidraw(path),
         number => this._settings.get_boolean('show-keyboard-name')
           ? this._keyboardName(hid, number)
-          : null));
+          : null, requestReport));
     } catch (e) {
       // Usually missing permissions: Solaar's udev rules grant access to
       // Logitech receivers and devices only.
@@ -119,15 +120,19 @@ export class KeyboardBacklightOsd {
       return;
 
     const descriptorPath = `${hid.get_sysfs_path()}/report_descriptor`;
-    if (await hasHidppReports(descriptorPath, this._cancellable))
-      await this.addHidraw(path, hid);
+    const reports = await readHidppReports(descriptorPath, this._cancellable);
+    if (reports)
+      await this.addHidraw(path, hid, reports.short ? SHORT_REPORT : LONG_REPORT);
   }
 
   _keyboardName(hid, number) {
     if (!hid)
       return null;
+    // A device connected directly answers as 0xFF. Other numbers on a node
+    // without the receiver driver, as with a Bolt receiver, are devices Linux
+    // doesn't list, and the node's name is the receiver's.
     if (hid.get_property('DRIVER') !== 'logitech-djreceiver')
-      return hid.get_property('HID_NAME') || null;
+      return (number === 0xff && hid.get_property('HID_NAME')) || null;
 
     const receiverPhysicalPath = hid.get_property('HID_PHYS');
     if (!receiverPhysicalPath || number === 0xff)
@@ -142,8 +147,9 @@ export class KeyboardBacklightOsd {
 }
 
 class HidppNode {
-  constructor(path, streams, onClosed, keyboardName) {
+  constructor(path, streams, onClosed, keyboardName, requestReport) {
     this._path = path;
+    this._requestReport = requestReport;
     this._onClosed = onClosed;
     this._keyboardName = keyboardName;
     this._channel = GLib.IOChannel.new_file(path, 'r+');
@@ -300,8 +306,8 @@ class HidppNode {
         },
       };
 
-      const report = new Uint8Array(REPORT_LENGTHS.get(SHORT_REPORT));
-      report.set([SHORT_REPORT, number, featureIndex, address, ...params]);
+      const report = new Uint8Array(REPORT_LENGTHS.get(this._requestReport));
+      report.set([this._requestReport, number, featureIndex, address, ...params]);
       this._output.write_bytes_async(new GLib.Bytes(report), GLib.PRIORITY_DEFAULT, this._cancellable,
         (stream, result) => {
           try {
@@ -349,8 +355,10 @@ async function loadUnixStreams() {
   }
 }
 
-// HID++ nodes have a vendor-defined usage page with the long report.
-async function hasHidppReports(descriptorPath, cancellable) {
+// HID++ nodes have a vendor-defined usage page and the long report. Most also
+// have the short one, but some, like keyboards over Bluetooth, only the long
+// one, and never answer a short request.
+export async function readHidppReports(descriptorPath, cancellable) {
   let descriptor;
   try {
     descriptor = await new Promise((resolve, reject) => {
@@ -363,17 +371,19 @@ async function hasHidppReports(descriptorPath, cancellable) {
       });
     });
   } catch {
-    return false;
+    return null;
   }
 
-  let vendorPage = false, longReport = false;
+  let vendorPage = false, shortReport = false, longReport = false;
   for (let i = 0; i + 2 < descriptor.length; i++) {
     // Usage Page (0xFFxx)
     if (descriptor[i] === 0x06 && descriptor[i + 2] === 0xff)
       vendorPage = true;
-    // Report ID (0x11)
+    // Report ID
+    if (descriptor[i] === 0x85 && descriptor[i + 1] === SHORT_REPORT)
+      shortReport = true;
     if (descriptor[i] === 0x85 && descriptor[i + 1] === LONG_REPORT)
       longReport = true;
   }
-  return vendorPage && longReport;
+  return vendorPage && longReport ? { short: shortReport } : null;
 }

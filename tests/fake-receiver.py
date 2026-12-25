@@ -8,6 +8,7 @@
 #   wake <number>  connect a sleeping device and announce it, as receivers do
 #   sleep <number> disconnect a device and announce it
 #   awake <number> connect a sleeping device without announcing it
+#   long-only on|off  ignore short requests, as keyboards over Bluetooth do
 
 import json
 import os
@@ -29,6 +30,8 @@ devices = {
     4: {'features': {BACKLIGHT2: (0x09, 1)}, 'awake': True},
 }
 
+long_only = False
+
 master, slave = os.openpty()
 tty.setraw(slave)
 print(os.ttyname(slave), flush=True)
@@ -49,6 +52,8 @@ def log(**entry):
 def answer(report):
     number, index, address = report[1:4]
     log(request=list(report))
+    if long_only and report[0] == 0x10:
+        return
     device = devices.get(number)
     if device is None:
         write([0x10, number, 0x8F, index, address, 0x09])  # not paired
@@ -85,7 +90,9 @@ while True:
         for line in lines:
             line = line.decode()
             command, argument = line.split()
-            if command == 'send':
+            if command == 'long-only':
+                long_only = argument == 'on'
+            elif command == 'send':
                 write(bytes.fromhex(argument))
             elif command == 'send-raw':
                 os.write(master, bytes.fromhex(argument))
