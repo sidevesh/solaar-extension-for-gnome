@@ -172,8 +172,9 @@ async function setKeyboardOsdEnabled(enabled) {
 }
 
 async function receiverCommand(command) {
+  const since = receiver.log.length;
   receiver.stdin.write_all(new TextEncoder().encode(`${command}\n`), null);
-  await waitFor(`the fake receiver to run "${command}"`, () => receiver.log.some(e => e.done === command));
+  await waitFor(`the fake receiver to run "${command}"`, () => receiver.log.slice(since).some(e => e.done === command));
 }
 
 const requests = () => receiver.log.filter(e => e.request).map(e => e.request);
