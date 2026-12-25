@@ -10,7 +10,6 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const LOGITECH_VENDOR_ID = 0x046d;
 const BACKLIGHT2 = 0x1982;
-const DEVICE_NAME = 0x0005;
 
 // A HID++ report's first byte is its report ID, which sets its length.
 const SHORT_REPORT = 0x10;
@@ -55,14 +54,16 @@ export class KeyboardBacklightOsd {
 
   // Starts listening on a hidraw node; HID++ nodes of Logitech devices are
   // found and added automatically.
-  async addHidraw(path) {
+  async addHidraw(path, hid = null) {
     await this._ready;
     if (this._cancellable.is_cancelled() || this._nodes.has(path))
       return;
 
     try {
       this._nodes.set(path, new HidppNode(path, this._streams, () => this._removeHidraw(path),
-        () => this._settings.get_boolean('show-keyboard-name')));
+        number => this._settings.get_boolean('show-keyboard-name')
+          ? this._keyboardName(hid, number)
+          : null));
     } catch (e) {
       // Usually missing permissions: Solaar's udev rules grant access to
       // Logitech receivers and devices only.
@@ -111,17 +112,40 @@ export class KeyboardBacklightOsd {
     const vendor = parseInt((hid.get_property('HID_ID') ?? '').split(':')[1], 16);
     if (vendor !== LOGITECH_VENDOR_ID)
       return;
+    // Linux forwards HID++ replies to both a receiver and its child HID
+    // device. Use the receiver only so their requests share one queue.
+    const parentHid = hid.get_parent_with_subsystem('hid', null);
+    if (parentHid?.get_property('DRIVER') === 'logitech-djreceiver')
+      return;
+
     const descriptorPath = `${hid.get_sysfs_path()}/report_descriptor`;
     if (await hasHidppReports(descriptorPath, this._cancellable))
-      await this.addHidraw(path);
+      await this.addHidraw(path, hid);
+  }
+
+  _keyboardName(hid, number) {
+    if (!hid)
+      return null;
+    if (hid.get_property('DRIVER') !== 'logitech-djreceiver')
+      return hid.get_property('HID_NAME') || null;
+
+    const receiverPhysicalPath = hid.get_property('HID_PHYS');
+    if (!receiverPhysicalPath || number === 0xff)
+      return null;
+
+    // Linux appends the paired device's slot to the receiver's HID_PHYS.
+    const childPhysicalPath = `${receiverPhysicalPath}:${number}`;
+    const child = this._udevClient?.query_by_subsystem('hid').find(device =>
+      device.get_property('HID_PHYS') === childPhysicalPath);
+    return child?.get_property('HID_NAME') || null;
   }
 }
 
 class HidppNode {
-  constructor(path, streams, onClosed, showsName) {
+  constructor(path, streams, onClosed, keyboardName) {
     this._path = path;
     this._onClosed = onClosed;
-    this._showsName = showsName;
+    this._keyboardName = keyboardName;
     this._channel = GLib.IOChannel.new_file(path, 'r+');
     const fd = this._channel.unix_get_fd();
     this._input = new streams.InputStream({ fd, close_fd: false });
@@ -130,9 +154,8 @@ class HidppNode {
     this._queue = Promise.resolve();
     this._pending = null;
     this._timeoutId = 0;
-    // Device number to the index of its backlight feature, 0 for a device
-    // without one, and its name when it has one. Missing until the device
-    // answered.
+    // Device number to the index of its backlight feature. Zero means the
+    // device has no backlight feature. Missing until the device answers.
     this._backlights = new Map();
     this._probing = new Set();
 
@@ -227,9 +250,9 @@ class HidppNode {
 
     // The backlight's only notification, function 0, sent whenever the
     // backlight changes: [number of levels, level, status, effect, ...]
-    const { index, name } = this._backlights.get(number);
+    const index = this._backlights.get(number);
     if (index && subId === index && address === 0x00)
-      showOsd(report[4], report[5], this._showsName() ? name : null);
+      showOsd(report[4], report[5], this._keyboardName(number));
   }
 
   async _probe(number) {
@@ -246,35 +269,10 @@ class HidppNode {
       if (this._cancellable.is_cancelled())
         return;
 
-      const backlight = { index: feature[4], name: null };
-      this._backlights.set(number, backlight);
-      if (backlight.index)
-        backlight.name = await this._readName(number);
+      this._backlights.set(number, feature[4]);
     } finally {
       this._probing.delete(number);
     }
-  }
-
-  // The device's name, or null if it can't say. The name feature returns its
-  // length, then the name in pieces of up to 16 characters.
-  async _readName(number) {
-    const feature = await this._request(number, 0x00, 0x0, [DEVICE_NAME >> 8, DEVICE_NAME & 0xff]);
-    const index = feature?.[4];
-    if (!index)
-      return null;
-
-    const length = (await this._request(number, index, 0x0))?.[4];
-    if (!length)
-      return null;
-
-    const name = [];
-    while (name.length < length) {
-      const piece = await this._request(number, index, 0x1, [name.length]);
-      if (!piece)
-        return null;
-      name.push(...piece.slice(4));
-    }
-    return new TextDecoder().decode(new Uint8Array(name.slice(0, length)));
   }
 
   // Sends one request at a time and resolves with the reply, or null on an

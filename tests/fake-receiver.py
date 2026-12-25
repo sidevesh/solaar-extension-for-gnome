@@ -17,21 +17,17 @@ import time
 import tty
 
 BACKLIGHT2 = 0x1982
-DEVICE_NAME = 0x0005
 # 0x20 is a receiver's mouse motion report, not HID++.
 LENGTHS = {0x10: 7, 0x11: 20, 0x12: 64, 0x20: 15}
 
 # Device number: features as {feature: (index, version)}. 1 is a mouse, 2 an
-# awake keyboard that knows its name, 3 a sleeping keyboard and 4 an older
-# keyboard.
+# awake keyboard, 3 a sleeping keyboard and 4 an older keyboard.
 devices = {
     1: {'features': {0x1004: (0x06, 1)}, 'awake': True},
-    2: {'features': {BACKLIGHT2: (0x0E, 3), DEVICE_NAME: (0x03, 1)}, 'awake': True},
+    2: {'features': {BACKLIGHT2: (0x0E, 3)}, 'awake': True},
     3: {'features': {BACKLIGHT2: (0x0B, 3)}, 'awake': False},
     4: {'features': {BACKLIGHT2: (0x09, 1)}, 'awake': True},
 }
-
-NAMES = {2: b'Test Keyboard'}
 
 master, slave = os.openpty()
 tty.setraw(slave)
@@ -66,14 +62,6 @@ def answer(report):
         found, version = device['features'].get(feature, (0, 0))
         write([0x11, number, index, address, found, 0, version])
         return
-    name = NAMES.get(number)
-    if name and index == device['features'][DEVICE_NAME][0]:
-        if function == 0:  # name feature: get the length
-            write([0x11, number, index, address, len(name)])
-            return
-        if function == 1:  # get the name from a character on, 16 at a time
-            write([0x11, number, index, address, *name[report[4]:report[4] + 16]])
-            return
     write([0x11, number, 0xFF, index, address, 0x02])  # invalid function
 
 

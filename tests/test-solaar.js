@@ -145,9 +145,17 @@ async function startFakeReceiver() {
   await addFakeReceiver();
 }
 
-// The node isn't a Logitech hidraw device, so it's added by hand.
-const addFakeReceiver = () =>
-  shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)});`);
+// The PTY has no udev metadata. Supply a receiver and one named child.
+const addFakeReceiver = () => shellEval(`
+  const osd = ${STATE_OBJ}._keyboardBacklight;
+  const hid = (properties) => ({ get_property: key => properties[key] ?? null });
+  const receiver = hid({ DRIVER: 'logitech-djreceiver', HID_PHYS: 'fake-receiver' });
+  const keyboard = hid({ HID_PHYS: 'fake-receiver:2', HID_NAME: 'Test Keyboard' });
+  osd._keyboardName = osd._keyboardName.bind({
+    _udevClient: { query_by_subsystem: () => [keyboard] },
+  });
+  await osd.addHidraw(${JSON.stringify(receiver.path)}, receiver);
+`);
 
 // The test bus can't start services, so the preferences service is started the
 // way its D-Bus service file says.
@@ -354,9 +362,7 @@ const tests = [
   }],
 
   ['labels the OSD with the keyboard name only when asked to', async () => {
-    // Keyboard 2 knows its name and keyboard 4 doesn't.
-    await waitFor('the extension to read the name of keyboard 2', () => shellEval(
-      `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2)?.name);`));
+    // Only keyboard 2 has a name in the fake udev metadata.
     await clearOsds();
     await sendBacklightLevel(2, 3);
     await sendBacklightLevel(4, 3);
@@ -365,11 +371,16 @@ const tests = [
 
     await setShowKeyboardName(true);
     await clearOsds();
-    await sendBacklightLevel(2, 3);
-    await sendBacklightLevel(4, 3);
+    await sendBacklightLevel(2, 4);
+    await sendBacklightLevel(4, 4);
     await expectOsds('OSDs with the name setting', [
-      keyboardOsd(3 / (KEYBOARD_LEVELS - 1), 'Test Keyboard'), keyboardOsd(3 / (KEYBOARD_LEVELS - 1))]);
+      keyboardOsd(4 / (KEYBOARD_LEVELS - 1), 'Test Keyboard'), keyboardOsd(4 / (KEYBOARD_LEVELS - 1))]);
     await setShowKeyboardName(false);
+
+    const otherRequests = requests().filter(([, , index, address, high, low]) =>
+      index !== 0 || (address >> 4) !== 0 || high !== 0x19 || low !== 0x82);
+    if (otherRequests.length)
+      throw new Error(`Expected only backlight feature lookups, got ${JSON.stringify(otherRequests)}`);
   }],
 
   ['shows a backlight without levels as full or empty', async () => {
