@@ -145,9 +145,25 @@ async function startFakeReceiver() {
   await addFakeReceiver();
 }
 
-// The node isn't a Logitech hidraw device, so it's added by hand.
-const addFakeReceiver = () =>
-  shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)});`);
+// The PTY has no udev metadata. Supply a receiver and one named child.
+const addFakeReceiver = () => shellEval(`
+  const osd = ${STATE_OBJ}._keyboardBacklight;
+  const hid = (properties) => ({ get_property: key => properties[key] ?? null });
+  const receiver = hid({ DRIVER: 'logitech-djreceiver', HID_PHYS: 'fake-receiver' });
+  const keyboard = hid({ HID_PHYS: 'fake-receiver:2', HID_NAME: 'Test Keyboard' });
+  osd._keyboardName = osd._keyboardName.bind({
+    _udevClient: { query_by_subsystem: () => [keyboard] },
+  });
+  await osd.addHidraw(${JSON.stringify(receiver.path)}, receiver);
+`);
+
+// Puts the node back as it was, once it has found keyboard 4 again.
+async function reAddFakeReceiver() {
+  await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+  await addFakeReceiver();
+  await waitFor('the extension to find the keyboards again', () => shellEval(
+    `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2) && n._backlights.get(4));`));
+}
 
 // The test bus can't start services, so the preferences service is started the
 // way its D-Bus service file says.
@@ -172,8 +188,9 @@ async function setKeyboardOsdEnabled(enabled) {
 }
 
 async function receiverCommand(command) {
+  const since = receiver.log.length;
   receiver.stdin.write_all(new TextEncoder().encode(`${command}\n`), null);
-  await waitFor(`the fake receiver to run "${command}"`, () => receiver.log.some(e => e.done === command));
+  await waitFor(`the fake receiver to run "${command}"`, () => receiver.log.slice(since).some(e => e.done === command));
 }
 
 const requests = () => receiver.log.filter(e => e.request).map(e => e.request);
@@ -353,9 +370,7 @@ const tests = [
   }],
 
   ['labels the OSD with the keyboard name only when asked to', async () => {
-    // Keyboard 2 knows its name and keyboard 4 doesn't.
-    await waitFor('the extension to read the name of keyboard 2', () => shellEval(
-      `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2)?.name);`));
+    // Only keyboard 2 has a name in the fake udev metadata.
     await clearOsds();
     await sendBacklightLevel(2, 3);
     await sendBacklightLevel(4, 3);
@@ -364,11 +379,36 @@ const tests = [
 
     await setShowKeyboardName(true);
     await clearOsds();
-    await sendBacklightLevel(2, 3);
-    await sendBacklightLevel(4, 3);
+    await sendBacklightLevel(2, 4);
+    await sendBacklightLevel(4, 4);
     await expectOsds('OSDs with the name setting', [
-      keyboardOsd(3 / (KEYBOARD_LEVELS - 1), 'Test Keyboard'), keyboardOsd(3 / (KEYBOARD_LEVELS - 1))]);
+      keyboardOsd(4 / (KEYBOARD_LEVELS - 1), 'Test Keyboard'), keyboardOsd(4 / (KEYBOARD_LEVELS - 1))]);
     await setShowKeyboardName(false);
+
+    const otherRequests = requests().filter(([, , index, address, high, low]) =>
+      index !== 0 || (address >> 4) !== 0 || high !== 0x19 || low !== 0x82);
+    if (otherRequests.length)
+      throw new Error(`Expected only backlight feature lookups, got ${JSON.stringify(otherRequests)}`);
+  }],
+
+  ['does not label a device with the name of a receiver without the receiver driver', async () => {
+    // As with a Bolt receiver: its devices have numbers, but Linux lists only the receiver.
+    await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
+    await shellEval(`
+      const properties = { DRIVER: 'hid-generic', HID_NAME: 'Logitech USB Receiver' };
+      await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)},
+        { get_property: key => properties[key] ?? null });`);
+    try {
+      await waitFor('the extension to find the backlight again', () => shellEval(
+        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2));`));
+      await setShowKeyboardName(true);
+      await clearOsds();
+      await sendBacklightLevel(2, 5);
+      await expectOsds('OSD', [keyboardOsd(5 / (KEYBOARD_LEVELS - 1))]);
+    } finally {
+      await setShowKeyboardName(false);
+      await reAddFakeReceiver();
+    }
   }],
 
   ['shows a backlight without levels as full or empty', async () => {
@@ -386,9 +426,9 @@ const tests = [
     try {
       await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
       const since = requests().length;
-      await shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)}, 0x11);`);
+      await shellEval(`await ${STATE_OBJ}._keyboardBacklight.addHidraw(${JSON.stringify(receiver.path)}, null, 0x11);`);
       await waitFor('the extension to find the backlight with long requests', () => shellEval(
-        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2)?.index);`));
+        `return [...${STATE_OBJ}._keyboardBacklight._nodes.values()].some(n => n._backlights.get(2));`));
       const sent = requests().slice(since);
       if (!sent.length || sent.some(report => report[0] !== 0x11 || report.length !== 20))
         throw new Error(`Expected only long requests, got ${JSON.stringify(sent.map(r => [r[0], r.length]))}`);
@@ -397,8 +437,7 @@ const tests = [
       await expectOsds('OSD', [keyboardOsd(2 / (KEYBOARD_LEVELS - 1))]);
     } finally {
       await receiverCommand('long-only off');
-      await shellEval(`${STATE_OBJ}._keyboardBacklight._removeHidraw(${JSON.stringify(receiver.path)});`);
-      await addFakeReceiver();
+      await reAddFakeReceiver();
     }
   }],
 

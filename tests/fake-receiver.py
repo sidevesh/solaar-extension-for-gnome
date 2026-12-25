@@ -18,21 +18,18 @@ import time
 import tty
 
 BACKLIGHT2 = 0x1982
-DEVICE_NAME = 0x0005
 # 0x20 is a receiver's mouse motion report, not HID++.
 LENGTHS = {0x10: 7, 0x11: 20, 0x12: 64, 0x20: 15}
 
 # Device number: features as {feature: (index, version)}. 1 is a mouse, 2 an
-# awake keyboard that knows its name, 3 a sleeping keyboard and 4 an older
-# keyboard.
+# awake keyboard, 3 a sleeping keyboard and 4 an older keyboard.
 devices = {
     1: {'features': {0x1004: (0x06, 1)}, 'awake': True},
-    2: {'features': {BACKLIGHT2: (0x0E, 3), DEVICE_NAME: (0x03, 1)}, 'awake': True},
+    2: {'features': {BACKLIGHT2: (0x0E, 3)}, 'awake': True},
     3: {'features': {BACKLIGHT2: (0x0B, 3)}, 'awake': False},
     4: {'features': {BACKLIGHT2: (0x09, 1)}, 'awake': True},
 }
 
-NAMES = {2: b'Test Keyboard'}
 long_only = False
 
 master, slave = os.openpty()
@@ -70,14 +67,6 @@ def answer(report):
         found, version = device['features'].get(feature, (0, 0))
         write([0x11, number, index, address, found, 0, version])
         return
-    name = NAMES.get(number)
-    if name and index == device['features'][DEVICE_NAME][0]:
-        if function == 0:  # name feature: get the length
-            write([0x11, number, index, address, len(name)])
-            return
-        if function == 1:  # get the name from a character on, 16 at a time
-            write([0x11, number, index, address, *name[report[4]:report[4] + 16]])
-            return
     write([0x11, number, 0xFF, index, address, 0x02])  # invalid function
 
 
@@ -87,23 +76,29 @@ def connection(number, connected, announce=True):
         write([0x10, number, 0x41, 0x04, 0x00 if connected else 0x40, 0x69, 0xB3])
 
 
+stdin_fd = sys.stdin.fileno()
+command_buffer = b''
 buffer = b''
 while True:
-    readable, _, _ = select.select([master, sys.stdin], [], [])
-    if sys.stdin in readable:
-        line = sys.stdin.readline()
-        if not line:
+    readable, _, _ = select.select([master, stdin_fd], [], [])
+    if stdin_fd in readable:
+        data = os.read(stdin_fd, 4096)
+        if not data:
             break
-        command, argument = line.split()
-        if command == 'long-only':
-            long_only = argument == 'on'
-        elif command == 'send':
-            write(bytes.fromhex(argument))
-        elif command == 'send-raw':
-            os.write(master, bytes.fromhex(argument))
-        else:
-            connection(int(argument), command != 'sleep', command != 'awake')
-        log(done=line.strip())
+        # Keep partial commands and drain all complete lines before selecting again.
+        *lines, command_buffer = (command_buffer + data).split(b'\n')
+        for line in lines:
+            line = line.decode()
+            command, argument = line.split()
+            if command == 'long-only':
+                long_only = argument == 'on'
+            elif command == 'send':
+                write(bytes.fromhex(argument))
+            elif command == 'send-raw':
+                os.write(master, bytes.fromhex(argument))
+            else:
+                connection(int(argument), command != 'sleep', command != 'awake')
+            log(done=line.strip())
     if master in readable:
         buffer += os.read(master, 64)
         while buffer and len(buffer) >= LENGTHS.get(buffer[0], 1):
